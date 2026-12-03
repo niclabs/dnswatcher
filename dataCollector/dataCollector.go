@@ -1,6 +1,7 @@
 package dataCollector
 
 import (
+	"context"
 	"database/sql"
 	"encoding/json"
 	"fmt"
@@ -18,6 +19,8 @@ import (
 	"github.com/niclabs/Observatorio/dbController"
 	"github.com/niclabs/Observatorio/dnsUtils"
 	"github.com/niclabs/Observatorio/geoIPUtils"
+	"github.com/niclabs/Observatorio/internal/analyzer"
+	"github.com/niclabs/Observatorio/internal/collector"
 	"github.com/niclabs/Observatorio/utils"
 	"github.com/oschwald/geoip2-golang"
 )
@@ -103,7 +106,7 @@ var rootServers = []RootServer{
 // Returns:
 //   - error: Returns an error if any step fails, otherwise returns nil.
 func InitCollect(dontProbeFileName string, drop bool, user string, password string, host string, port int, dbname string, geoipdb *geoIPUtils.GeoipDB, dnsServers []string) error {
-	drop = false //be careful, if this is true, it will drop the complete database
+	// drop = false //be careful, if this is true, it will drop the complete database
 	//check Dont probelist file
 	dontProbeList = InitializeDontProbeList(dontProbeFileName)
 
@@ -255,13 +258,6 @@ func createCollectorRoutines(db *sql.DB, inputFile string, runId int) {
 		return
 	}
 
-	domainIDs, err := loadDomainIDsFromDB(db)
-	if err != nil {
-		log.Printf("error cargando domainIDs: %v", err)
-		// can continue with empty map
-		domainIDs = make(map[string]int)
-	}
-
 	domain_list_size = len(domainsList)
 
 	domainsList_normalized := normalizeDomainsList(domainsList)
@@ -305,6 +301,12 @@ func createCollectorRoutines(db *sql.DB, inputFile string, runId int) {
 
 	// Wait for routines to finish
 	wg.Wait()
+
+	domainIDs, err := loadDomainIDsFromDB(db)
+	if err != nil {
+		log.Printf("error cargando domainIDs: %v", err)
+		domainIDs = make(map[string]int)
+	}
 
 	// Collect root server availability data
 	availabilityWg := sync.WaitGroup{}
@@ -1070,6 +1072,62 @@ func collectSingleDomainInfo(domainName string, runId int, db *sql.DB) {
 	{ //Check NSs of the domain
 		// Obtain NS records for the domain
 		var domainsNameservers = getDomainsNameservers(domainName)
+		primaryNameservers := make([]string, 0, len(domainsNameservers))
+		for _, nameserver := range domainsNameservers {
+			if ns, ok := nameserver.(*dns.NS); ok {
+				primaryNameservers = append(primaryNameservers, ns.Ns)
+			}
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		parentNameservers, delegationErr := collector.NewTLDCollector(dnsClient).GetDelegatedNS(ctx, domainName)
+		cancel()
+		if delegationErr != nil {
+			manageError(fmt.Sprintf("delegation check: %s: %v", domainName, delegationErr))
+			dbController.SaveDelegationDiagnosis(runId, domainId, analyzer.DelegationDiagnosis{
+				Status:         "warning",
+				Message:        "delegation_error",
+				PrimaryServers: primaryNameservers,
+			}, db)
+		} else {
+			dbController.SaveDelegationDiagnosis(runId, domainId, analyzer.CompareNS(primaryNameservers, parentNameservers), db)
+		}
+
+		soaResults := make([]analyzer.NSSerialResult, 0, len(primaryNameservers))
+		authorityResults := make([]analyzer.AuthoritativeCheckResult, 0, len(primaryNameservers))
+		for _, nameserver := range primaryNameservers {
+			soaResult, authorityResult := queryAuthoritativeAndSOA(nameserver, domainName)
+			soaResults = append(soaResults, soaResult)
+			authorityResults = append(authorityResults, authorityResult)
+		}
+		dbController.SaveSOASyncDiagnosis(runId, domainId, analyzer.ValidateSerialSync(soaResults), db)
+		dbController.SaveAuthoritativeDiagnosis(runId, domainId, analyzer.ValidateAuthoritativeFlags(authorityResults), db)
+		recursionResults := make([]analyzer.RecursionCheckResult, 0, len(primaryNameservers))
+		for index, nameserver := range primaryNameservers {
+			if authorityResults[index].Authoritative != nil &&
+				*authorityResults[index].Authoritative &&
+				authorityResults[index].Error == "" {
+				recursionResults = append(recursionResults, queryRecursionAndAA(nameserver, domainName))
+			}
+		}
+		dbController.SaveRecursionDiagnosis(runId, domainId, analyzer.ValidateOpenRecursion(recursionResults), db)
+		ednsResults := make([]analyzer.EDNS0CheckResult, 0, len(primaryNameservers))
+		for index, nameserver := range primaryNameservers {
+			if authorityResults[index].Authoritative != nil &&
+				*authorityResults[index].Authoritative &&
+				authorityResults[index].Error == "" {
+				ednsResults = append(ednsResults, queryEDNS0(nameserver, domainName))
+			}
+		}
+		dbController.SaveEDNS0Diagnosis(runId, domainId, analyzer.ValidateEDNS0(ednsResults), db)
+		tcpResults := make([]analyzer.TCPCheckResult, 0, len(primaryNameservers))
+		for index, nameserver := range primaryNameservers {
+			if authorityResults[index].Authoritative != nil &&
+				*authorityResults[index].Authoritative &&
+				authorityResults[index].Error == "" {
+				tcpResults = append(tcpResults, queryTCPSupport(nameserver, domainName))
+			}
+		}
+		dbController.SaveTCPDiagnosis(runId, domainId, analyzer.ValidateTCPSupport(tcpResults), db)
 
 		for _, nameserver := range domainsNameservers { //for each nameserver of the current domain_name
 			if ns, ok := nameserver.(*dns.NS); ok {
@@ -1216,6 +1274,142 @@ func collectAvailabilityData(runId int, db *sql.DB) {
 				}
 			*/
 		}
+	}
+}
+
+// queryAuthoritativeAndSOA queries the domain SOA and captures the response AA flag.
+func queryAuthoritativeAndSOA(nsServer, domainName string) (analyzer.NSSerialResult, analyzer.AuthoritativeCheckResult) {
+	client := &dns.Client{Timeout: 4 * time.Second}
+	message := new(dns.Msg)
+	message.SetQuestion(dns.Fqdn(domainName), dns.TypeSOA)
+
+	response, _, err := client.Exchange(message, net.JoinHostPort(nsServer, "53"))
+	if err != nil {
+		return analyzer.NSSerialResult{Server: nsServer, Error: "ns_unverifiable_error"},
+			analyzer.AuthoritativeCheckResult{Server: nsServer, Error: "ns_unverifiable_error"}
+	}
+	if response == nil {
+		return analyzer.NSSerialResult{Server: nsServer, Error: "ns_unverifiable_null_error"},
+			analyzer.AuthoritativeCheckResult{Server: nsServer, Error: "ns_unverifiable_null_error"}
+	}
+
+	authoritative := response.Authoritative
+	authorityResult := analyzer.AuthoritativeCheckResult{
+		Server:        nsServer,
+		Authoritative: &authoritative,
+	}
+	if !authoritative {
+		authorityResult.Error = "ns_unverifiable_noauth_error"
+		return analyzer.NSSerialResult{Server: nsServer, Error: "ns_unverifiable_noauth_error"},
+			authorityResult
+	}
+
+	if response.Rcode != dns.RcodeSuccess {
+		return analyzer.NSSerialResult{Server: nsServer, Error: "ns_unverifiable_rcode_error"},
+			authorityResult
+	}
+	for _, answer := range response.Answer {
+		if soa, ok := answer.(*dns.SOA); ok {
+			serial := soa.Serial
+			return analyzer.NSSerialResult{Server: nsServer, Serial: &serial}, authorityResult
+		}
+	}
+	authorityResult.Error = "ns_unverifiable_no_soa"
+	return analyzer.NSSerialResult{Server: nsServer, Error: "ns_unverifiable_no_soa"}, authorityResult
+}
+
+// querySOASerial queries the domain SOA directly from one authoritative server.
+func querySOASerial(nsServer, domainName string) analyzer.NSSerialResult {
+	result, _ := queryAuthoritativeAndSOA(nsServer, domainName)
+	return result
+}
+
+// queryRecursionAndAA sends RD=1 and captures the response AA and RA flags.
+func queryRecursionAndAA(nsServer, domainName string) analyzer.RecursionCheckResult {
+	client := &dns.Client{Timeout: 4 * time.Second}
+	message := new(dns.Msg)
+	message.SetQuestion(dns.Fqdn(domainName), dns.TypeSOA)
+	message.RecursionDesired = true
+
+	response, _, err := client.Exchange(message, net.JoinHostPort(nsServer, "53"))
+	if err != nil {
+		return analyzer.RecursionCheckResult{Server: nsServer, Error: "ns_unverifiable_error"}
+	}
+	if response == nil {
+		return analyzer.RecursionCheckResult{Server: nsServer, Error: "ns_unverifiable_null_error"}
+	}
+
+	authoritative := response.Authoritative
+	recursionAvailable := response.RecursionAvailable
+	return analyzer.RecursionCheckResult{
+		Server:             nsServer,
+		Authoritative:      &authoritative,
+		RecursionAvailable: &recursionAvailable,
+	}
+}
+
+// queryEDNS0 requests an EDNS0 OPT record with a 1232-byte UDP buffer.
+func queryEDNS0(nsServer, domainName string) analyzer.EDNS0CheckResult {
+	client := &dns.Client{Timeout: 4 * time.Second}
+	message := new(dns.Msg)
+	message.SetQuestion(dns.Fqdn(domainName), dns.TypeSOA)
+	message.SetEdns0(1232, false)
+
+	response, _, err := client.Exchange(message, net.JoinHostPort(nsServer, "53"))
+	if err != nil {
+		return analyzer.EDNS0CheckResult{Server: nsServer, Error: "ns_unverifiable_error"}
+	}
+	if response == nil {
+		return analyzer.EDNS0CheckResult{Server: nsServer, Error: "ns_unverifiable_null_error"}
+	}
+
+	supported := response.IsEdns0() != nil
+	return analyzer.EDNS0CheckResult{
+		Server:         nsServer,
+		EDNS0Supported: &supported,
+	}
+}
+
+// queryTCPSupport performs a direct SOA query over TCP on port 53.
+func queryTCPSupport(nsServer, domainName string) analyzer.TCPCheckResult {
+	client := &dns.Client{Net: "tcp", Timeout: 5 * time.Second}
+	message := new(dns.Msg)
+	message.SetQuestion(dns.Fqdn(domainName), dns.TypeSOA)
+
+	response, _, err := client.Exchange(message, net.JoinHostPort(nsServer, "53"))
+	if err != nil {
+		if timeout, ok := err.(net.Error); ok && timeout.Timeout() {
+			return analyzer.TCPCheckResult{Server: nsServer, Error: "tcp_timeout"}
+		}
+		unsupported := false
+		return analyzer.TCPCheckResult{
+			Server:       nsServer,
+			TCPSupported: &unsupported,
+			Error:        "tcp_connection_failed",
+		}
+	}
+	if response == nil {
+		return analyzer.TCPCheckResult{Server: nsServer, Error: "tcp_null_response"}
+	}
+	if response.Rcode != dns.RcodeSuccess {
+		unsupported := false
+		return analyzer.TCPCheckResult{
+			Server:       nsServer,
+			TCPSupported: &unsupported,
+			Error:        "tcp_invalid_response",
+		}
+	}
+	for _, answer := range response.Answer {
+		if _, ok := answer.(*dns.SOA); ok {
+			supported := true
+			return analyzer.TCPCheckResult{Server: nsServer, TCPSupported: &supported}
+		}
+	}
+	unsupported := false
+	return analyzer.TCPCheckResult{
+		Server:       nsServer,
+		TCPSupported: &unsupported,
+		Error:        "tcp_no_soa",
 	}
 }
 
