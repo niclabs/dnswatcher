@@ -12,16 +12,20 @@ type RecursionCheckResult struct {
 type RecursionDiagnosis struct {
 	OpenRecursionRisk          bool                   `json:"open_recursion_risk"`
 	VulnerableRecursionServers []RecursionCheckResult `json:"vulnerable_recursion_servers"`
+	UnverifiableServers        []RecursionCheckResult `json:"unverifiable_servers"`
 }
 
-// ValidateOpenRecursion flags authoritative servers that advertise RA.
+// ValidateOpenRecursion flags servers that advertise recursive service.
 func ValidateOpenRecursion(results []RecursionCheckResult) RecursionDiagnosis {
 	diagnosis := RecursionDiagnosis{
 		VulnerableRecursionServers: []RecursionCheckResult{},
+		UnverifiableServers:        []RecursionCheckResult{},
 	}
 	for _, result := range results {
-		if result.Authoritative != nil && *result.Authoritative &&
-			result.RecursionAvailable != nil && *result.RecursionAvailable {
+		if result.Error != "" || result.RecursionAvailable == nil {
+			diagnosis.UnverifiableServers = append(diagnosis.UnverifiableServers, result)
+		}
+		if result.RecursionAvailable != nil && *result.RecursionAvailable {
 			diagnosis.OpenRecursionRisk = true
 			diagnosis.VulnerableRecursionServers = append(diagnosis.VulnerableRecursionServers, result)
 		}

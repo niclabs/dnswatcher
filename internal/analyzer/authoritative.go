@@ -12,23 +12,25 @@ type AuthoritativeCheckResult struct {
 type AuthoritativeDiagnosis struct {
 	AllAuthoritative        bool                       `json:"all_authoritative"`
 	NonAuthoritativeServers []AuthoritativeCheckResult `json:"non_authoritative_servers"`
+	UnverifiableServers     []AuthoritativeCheckResult `json:"unverifiable_servers"`
 }
 
 // ValidateAuthoritativeFlags evaluates the AA flag for each server response.
 func ValidateAuthoritativeFlags(results []AuthoritativeCheckResult) AuthoritativeDiagnosis {
 	diagnosis := AuthoritativeDiagnosis{
 		NonAuthoritativeServers: []AuthoritativeCheckResult{},
+		UnverifiableServers:     []AuthoritativeCheckResult{},
 	}
-	validCount := 0
 	for _, result := range results {
-		if result.Authoritative == nil {
-			continue
+		if result.Authoritative == nil || (result.Error != "" && *result.Authoritative) {
+			diagnosis.UnverifiableServers = append(diagnosis.UnverifiableServers, result)
 		}
-		validCount++
-		if !*result.Authoritative {
+		if result.Authoritative != nil && !*result.Authoritative {
 			diagnosis.NonAuthoritativeServers = append(diagnosis.NonAuthoritativeServers, result)
 		}
 	}
-	diagnosis.AllAuthoritative = validCount > 0 && len(diagnosis.NonAuthoritativeServers) == 0
+	diagnosis.AllAuthoritative = len(results) > 0 &&
+		len(diagnosis.UnverifiableServers) == 0 &&
+		len(diagnosis.NonAuthoritativeServers) == 0
 	return diagnosis
 }

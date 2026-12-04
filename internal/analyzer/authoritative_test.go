@@ -29,3 +29,30 @@ func TestValidateAuthoritativeFlagsRequiresAResponse(t *testing.T) {
 		t.Fatal("expected no-response diagnosis not to be authoritative")
 	}
 }
+
+func TestValidateAuthoritativeFlagsAcceptsAllValidResponses(t *testing.T) {
+	authoritative := true
+	diagnosis := ValidateAuthoritativeFlags([]AuthoritativeCheckResult{
+		{Server: "ns1.example", Authoritative: &authoritative},
+		{Server: "ns2.example", Authoritative: &authoritative},
+	})
+
+	if !diagnosis.AllAuthoritative {
+		t.Fatal("expected every valid authoritative response to pass")
+	}
+}
+
+func TestValidateAuthoritativeFlagsRejectsPartialResponses(t *testing.T) {
+	authoritative := true
+	diagnosis := ValidateAuthoritativeFlags([]AuthoritativeCheckResult{
+		{Server: "ns1.example", Authoritative: &authoritative},
+		{Server: "ns2.example", Error: "ns_unverifiable_error"},
+	})
+
+	if diagnosis.AllAuthoritative {
+		t.Fatal("expected an unverifiable server to prevent an all-authoritative result")
+	}
+	if len(diagnosis.UnverifiableServers) != 1 || diagnosis.UnverifiableServers[0].Server != "ns2.example" {
+		t.Fatalf("unverifiable servers = %#v", diagnosis.UnverifiableServers)
+	}
+}

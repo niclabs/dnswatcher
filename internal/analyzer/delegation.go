@@ -30,6 +30,11 @@ func CompareNS(primaryNS, parentNS []string) DelegationDiagnosis {
 		TLDServers:       values(parent),
 		PrimaryServers:   values(primary),
 	}
+	if len(primary) == 0 || len(parent) == 0 {
+		result.Status = "warning"
+		result.Message = "delegation_unverifiable"
+		return result
+	}
 	if len(missingInPrimary) > 0 || len(missingInParent) > 0 {
 		result.Status = "warning"
 		result.Message = "delegation_warning"

@@ -40,3 +40,18 @@ func TestValidateSerialSyncTieUsesFirstValidSerial(t *testing.T) {
 		t.Fatalf("reference serial = %v, want %d", diagnosis.ReferenceSerial, first)
 	}
 }
+
+func TestValidateSerialSyncKeepsUnverifiableServersVisible(t *testing.T) {
+	serial := uint32(2026110801)
+	diagnosis := ValidateSerialSync([]NSSerialResult{
+		{Server: "ns1.example", Serial: &serial},
+		{Server: "ns2.example", Error: "ns_unverifiable_error"},
+	})
+
+	if !diagnosis.IsSynchronized {
+		t.Fatal("expected the valid serials to be synchronized")
+	}
+	if len(diagnosis.UnverifiableServers) != 1 || diagnosis.UnverifiableServers[0] != "ns2.example" {
+		t.Fatalf("unverifiable servers = %#v", diagnosis.UnverifiableServers)
+	}
+}

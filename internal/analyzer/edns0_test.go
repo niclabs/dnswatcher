@@ -11,6 +11,7 @@ func TestValidateEDNS0(t *testing.T) {
 		results      []EDNS0CheckResult
 		expected     bool
 		nonEDNSCount int
+		unverifiable int
 	}{
 		{
 			name: "all servers support EDNS0",
@@ -33,6 +34,15 @@ func TestValidateEDNS0(t *testing.T) {
 			results: []EDNS0CheckResult{
 				{Server: "ns1.example", Error: "ns_unverifiable_error"},
 			},
+			unverifiable: 1,
+		},
+		{
+			name: "partial responses are not successful",
+			results: []EDNS0CheckResult{
+				{Server: "ns1.example", EDNS0Supported: &supported},
+				{Server: "ns2.example", Error: "ns_unverifiable_error"},
+			},
+			unverifiable: 1,
 		},
 	}
 
@@ -44,6 +54,9 @@ func TestValidateEDNS0(t *testing.T) {
 			}
 			if len(diagnosis.NonEDNS0Servers) != test.nonEDNSCount {
 				t.Fatalf("non-EDNS0 servers = %d, want %d", len(diagnosis.NonEDNS0Servers), test.nonEDNSCount)
+			}
+			if len(diagnosis.UnverifiableServers) != test.unverifiable {
+				t.Fatalf("unverifiable servers = %d, want %d", len(diagnosis.UnverifiableServers), test.unverifiable)
 			}
 		})
 	}

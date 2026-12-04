@@ -7,10 +7,11 @@ func TestValidateTCPSupport(t *testing.T) {
 	unsupported := false
 
 	tests := []struct {
-		name        string
-		results     []TCPCheckResult
-		expected    bool
-		nonTCPCount int
+		name         string
+		results      []TCPCheckResult
+		expected     bool
+		nonTCPCount  int
+		unverifiable int
 	}{
 		{
 			name: "all servers support TCP",
@@ -26,13 +27,23 @@ func TestValidateTCPSupport(t *testing.T) {
 				{Server: "ns1.example", TCPSupported: &supported},
 				{Server: "ns2.example", TCPSupported: &unsupported, Error: "tcp_connection_failed"},
 			},
-			nonTCPCount: 1,
+			nonTCPCount:  1,
+			unverifiable: 1,
 		},
 		{
 			name: "no verifiable server",
 			results: []TCPCheckResult{
 				{Server: "ns1.example", Error: "tcp_timeout"},
 			},
+			unverifiable: 1,
+		},
+		{
+			name: "partial responses are not successful",
+			results: []TCPCheckResult{
+				{Server: "ns1.example", TCPSupported: &supported},
+				{Server: "ns2.example", Error: "tcp_timeout"},
+			},
+			unverifiable: 1,
 		},
 	}
 
@@ -44,6 +55,9 @@ func TestValidateTCPSupport(t *testing.T) {
 			}
 			if len(diagnosis.NonTCPServers) != test.nonTCPCount {
 				t.Fatalf("non-TCP servers = %d, want %d", len(diagnosis.NonTCPServers), test.nonTCPCount)
+			}
+			if len(diagnosis.UnverifiableServers) != test.unverifiable {
+				t.Fatalf("unverifiable servers = %d, want %d", len(diagnosis.UnverifiableServers), test.unverifiable)
 			}
 		})
 	}

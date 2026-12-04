@@ -9,7 +9,19 @@ import (
 	"time"
 
 	"github.com/miekg/dns"
-	"github.com/niclabs/Observatorio/internal/analyzer"
+)
+
+const (
+	DiagnosticStatusOK      = "ok"
+	DiagnosticStatusWarning = "warning"
+	DiagnosticStatusError   = "error"
+
+	DiagnosticTestDelegation    = "delegation"
+	DiagnosticTestSOASerialSync = "soa_serial_sync"
+	DiagnosticTestAuthoritative = "authoritative_flag"
+	DiagnosticTestOpenRecursion = "open_recursion"
+	DiagnosticTestEDNS0Support  = "edns0_support"
+	DiagnosticTestTCPSupport    = "tcp_support"
 )
 
 // CreateTables creates all necessary tables in the database for the DNS analysis application.
@@ -26,6 +38,7 @@ import (
 //   - nsec3: Stores NSEC3 records for domains.
 //   - ds: Stores DS records for domains.
 //   - availability_metrics: Stores availability metrics by transport and address.
+//   - domain_diagnostics: Stores each DoctorDNS result as a generic JSONB record.
 //
 // Panics if any table creation fails.
 func CreateTables(db *sql.DB, drop bool) {
@@ -74,43 +87,7 @@ func CreateTables(db *sql.DB, drop bool) {
 		panic(err)
 	}
 
-	_, err = db.Exec(`CREATE TABLE IF NOT EXISTS domain_diagnostics (
-		id SERIAL PRIMARY KEY,
-		run_id integer NOT NULL REFERENCES runs(id) ON DELETE CASCADE,
-		domain_id integer NOT NULL REFERENCES domain(id) ON DELETE CASCADE,
-		delegation_status varchar(20),
-		delegation_missing_in_primary jsonb,
-		delegation_missing_in_parent jsonb,
-		soa_serial_sync bool,
-		soa_reference_serial bigint,
-		authoritative_flag_check bool,
-		non_authoritative_servers jsonb,
-		open_recursion_risk bool,
-		vulnerable_recursion_servers jsonb,
-		edns0_validation bool,
-		non_edns0_servers jsonb,
-		tcp_support_validation bool,
-		non_tcp_servers jsonb,
-		created_at timestamp NOT NULL DEFAULT now()
-	)`)
-	if err != nil {
-		fmt.Println("OpenConnections", db.Stats())
-		panic(err)
-	}
-	_, err = db.Exec(`ALTER TABLE domain_diagnostics
-		ADD COLUMN IF NOT EXISTS soa_serial_sync bool,
-		ADD COLUMN IF NOT EXISTS soa_reference_serial bigint,
-		ADD COLUMN IF NOT EXISTS soa_mismatch_servers jsonb,
-		ADD COLUMN IF NOT EXISTS soa_unverifiable_servers jsonb,
-		ADD COLUMN IF NOT EXISTS authoritative_flag_check bool,
-		ADD COLUMN IF NOT EXISTS non_authoritative_servers jsonb,
-		ADD COLUMN IF NOT EXISTS open_recursion_risk bool,
-		ADD COLUMN IF NOT EXISTS vulnerable_recursion_servers jsonb,
-		ADD COLUMN IF NOT EXISTS edns0_validation bool,
-		ADD COLUMN IF NOT EXISTS non_edns0_servers jsonb,
-		ADD COLUMN IF NOT EXISTS tcp_support_validation bool,
-		ADD COLUMN IF NOT EXISTS non_tcp_servers jsonb`)
-	if err != nil {
+	if err := ensureDomainDiagnosticsTable(db); err != nil {
 		fmt.Println("OpenConnections", db.Stats())
 		panic(err)
 	}
@@ -194,121 +171,216 @@ func CreateTables(db *sql.DB, drop bool) {
 
 }
 
-// SaveDelegationDiagnosis stores the comparison between the primary zone and its parent delegation.
-func SaveDelegationDiagnosis(runID, domainID int, diagnosis analyzer.DelegationDiagnosis, db *sql.DB) {
-	missingInPrimary, err := json.Marshal(diagnosis.MissingInPrimary)
-	if err != nil {
-		panic(err)
+// SaveDomainDiagnostic stores one diagnostic result as a generic JSONB record.
+func SaveDomainDiagnostic(runID, domainID int, testName, status string, payload any, db *sql.DB) {
+	switch status {
+	case DiagnosticStatusOK, DiagnosticStatusWarning, DiagnosticStatusError:
+	default:
+		panic(fmt.Errorf("invalid diagnostic status %q", status))
 	}
-	missingInParent, err := json.Marshal(diagnosis.MissingInParent)
+
+	result, err := json.Marshal(payload)
 	if err != nil {
 		panic(err)
 	}
 	_, err = db.Exec(
-		`INSERT INTO domain_diagnostics
-			(run_id, domain_id, delegation_status, delegation_missing_in_primary, delegation_missing_in_parent)
-		 VALUES ($1, $2, $3, $4::jsonb, $5::jsonb)`,
-		runID, domainID, diagnosis.Status, missingInPrimary, missingInParent,
+		`INSERT INTO domain_diagnostics (run_id, domain_id, test_name, status, result)
+		 VALUES ($1, $2, $3, $4, $5::jsonb)
+		 ON CONFLICT (run_id, domain_id, test_name)
+		 DO UPDATE SET status = EXCLUDED.status, result = EXCLUDED.result, created_at = now()`,
+		runID, domainID, testName, status, string(result),
 	)
 	if err != nil {
 		panic(err)
 	}
 }
 
-// SaveSOASyncDiagnosis updates the SOA synchronization metrics for a domain run.
-func SaveSOASyncDiagnosis(runID, domainID int, diagnosis analyzer.SOASyncDiagnosis, db *sql.DB) {
-	outOfSync, err := json.Marshal(diagnosis.OutOfSyncServers)
+func ensureDomainDiagnosticsTable(db *sql.DB) error {
+	tx, err := db.Begin()
 	if err != nil {
-		panic(err)
+		return fmt.Errorf("begin domain diagnostics migration: %w", err)
 	}
-	unverifiable, err := json.Marshal(diagnosis.UnverifiableServers)
-	if err != nil {
-		panic(err)
+	defer tx.Rollback()
+
+	var tableExists bool
+	if err := tx.QueryRow(`SELECT EXISTS (
+		SELECT 1 FROM information_schema.tables
+		WHERE table_schema = current_schema() AND table_name = 'domain_diagnostics'
+	)`).Scan(&tableExists); err != nil {
+		return fmt.Errorf("check domain_diagnostics table: %w", err)
 	}
-	_, err = db.Exec(
-		`UPDATE domain_diagnostics
-		 SET soa_serial_sync = $1,
-		     soa_reference_serial = $2,
-		     soa_mismatch_servers = $3::jsonb,
-		     soa_unverifiable_servers = $4::jsonb
-		 WHERE run_id = $5 AND domain_id = $6`,
-		diagnosis.IsSynchronized, diagnosis.ReferenceSerial, outOfSync, unverifiable, runID, domainID,
-	)
-	if err != nil {
-		panic(err)
+	if !tableExists {
+		if err := createDomainDiagnosticsTable(tx); err != nil {
+			return err
+		}
+		if err := createDomainDiagnosticsIndexes(tx); err != nil {
+			return err
+		}
+		return tx.Commit()
 	}
+
+	var genericSchema bool
+	if err := tx.QueryRow(`SELECT EXISTS (
+		SELECT 1 FROM information_schema.columns
+		WHERE table_schema = current_schema()
+		  AND table_name = 'domain_diagnostics'
+		  AND column_name = 'test_name'
+	)`).Scan(&genericSchema); err != nil {
+		return fmt.Errorf("check domain_diagnostics schema: %w", err)
+	}
+	if genericSchema {
+		if err := createDomainDiagnosticsIndexes(tx); err != nil {
+			return err
+		}
+		return tx.Commit()
+	}
+
+	var legacyTableExists bool
+	if err := tx.QueryRow(`SELECT EXISTS (
+		SELECT 1 FROM information_schema.tables
+		WHERE table_schema = current_schema() AND table_name = 'domain_diagnostics_legacy'
+	)`).Scan(&legacyTableExists); err != nil {
+		return fmt.Errorf("check legacy diagnostics table: %w", err)
+	}
+	if legacyTableExists {
+		return fmt.Errorf("cannot migrate domain_diagnostics: domain_diagnostics_legacy already exists")
+	}
+
+	if _, err := tx.Exec(`ALTER TABLE domain_diagnostics
+		ADD COLUMN IF NOT EXISTS delegation_status varchar(20),
+		ADD COLUMN IF NOT EXISTS delegation_missing_in_primary jsonb,
+		ADD COLUMN IF NOT EXISTS delegation_missing_in_parent jsonb,
+		ADD COLUMN IF NOT EXISTS soa_serial_sync bool,
+		ADD COLUMN IF NOT EXISTS soa_reference_serial bigint,
+		ADD COLUMN IF NOT EXISTS soa_mismatch_servers jsonb,
+		ADD COLUMN IF NOT EXISTS soa_unverifiable_servers jsonb,
+		ADD COLUMN IF NOT EXISTS authoritative_flag_check bool,
+		ADD COLUMN IF NOT EXISTS non_authoritative_servers jsonb,
+		ADD COLUMN IF NOT EXISTS open_recursion_risk bool,
+		ADD COLUMN IF NOT EXISTS vulnerable_recursion_servers jsonb,
+		ADD COLUMN IF NOT EXISTS edns0_validation bool,
+		ADD COLUMN IF NOT EXISTS non_edns0_servers jsonb,
+		ADD COLUMN IF NOT EXISTS tcp_support_validation bool,
+		ADD COLUMN IF NOT EXISTS non_tcp_servers jsonb`); err != nil {
+		return fmt.Errorf("prepare legacy domain_diagnostics: %w", err)
+	}
+	if _, err := tx.Exec(`ALTER TABLE domain_diagnostics
+		DROP CONSTRAINT IF EXISTS domain_diagnostics_pkey`); err != nil {
+		return fmt.Errorf("prepare legacy domain_diagnostics primary key: %w", err)
+	}
+	if _, err := tx.Exec(`ALTER SEQUENCE IF EXISTS domain_diagnostics_id_seq
+		RENAME TO domain_diagnostics_legacy_id_seq`); err != nil {
+		return fmt.Errorf("prepare legacy domain_diagnostics sequence: %w", err)
+	}
+	if _, err := tx.Exec(`ALTER TABLE domain_diagnostics RENAME TO domain_diagnostics_legacy`); err != nil {
+		return fmt.Errorf("rename legacy domain_diagnostics: %w", err)
+	}
+	if err := createDomainDiagnosticsTable(tx); err != nil {
+		return err
+	}
+
+	migrations := []string{
+		`SELECT DISTINCT ON (run_id, domain_id) run_id, domain_id, 'delegation',
+			CASE WHEN delegation_status = 'ok' THEN 'ok' ELSE 'warning' END,
+			jsonb_build_object(
+				'status', delegation_status,
+				'missing_in_primary', COALESCE(delegation_missing_in_primary, '[]'::jsonb),
+				'missing_in_parent', COALESCE(delegation_missing_in_parent, '[]'::jsonb))
+		 FROM domain_diagnostics_legacy
+		 WHERE delegation_status IS NOT NULL
+		 ORDER BY run_id, domain_id, created_at DESC, id DESC`,
+		`SELECT DISTINCT ON (run_id, domain_id) run_id, domain_id, 'soa_serial_sync',
+			CASE WHEN COALESCE(soa_serial_sync, false)
+				AND COALESCE(jsonb_array_length(soa_mismatch_servers), 0) = 0
+				AND COALESCE(jsonb_array_length(soa_unverifiable_servers), 0) = 0
+				THEN 'ok' ELSE 'warning' END,
+			jsonb_build_object(
+				'is_synchronized', COALESCE(soa_serial_sync, false),
+				'reference_serial', soa_reference_serial,
+				'has_mismatch', COALESCE(jsonb_array_length(soa_mismatch_servers), 0) > 0,
+				'out_of_sync_servers', COALESCE(soa_mismatch_servers, '[]'::jsonb),
+				'unverifiable_servers', COALESCE(soa_unverifiable_servers, '[]'::jsonb))
+		 FROM domain_diagnostics_legacy
+		 WHERE soa_serial_sync IS NOT NULL OR soa_reference_serial IS NOT NULL
+			OR soa_mismatch_servers IS NOT NULL OR soa_unverifiable_servers IS NOT NULL
+		 ORDER BY run_id, domain_id, created_at DESC, id DESC`,
+		`SELECT DISTINCT ON (run_id, domain_id) run_id, domain_id, 'authoritative_flag',
+			CASE WHEN authoritative_flag_check THEN 'ok' ELSE 'warning' END,
+			jsonb_build_object(
+				'all_authoritative', COALESCE(authoritative_flag_check, false),
+				'non_authoritative_servers', COALESCE(non_authoritative_servers, '[]'::jsonb))
+		 FROM domain_diagnostics_legacy
+		 WHERE authoritative_flag_check IS NOT NULL OR non_authoritative_servers IS NOT NULL
+		 ORDER BY run_id, domain_id, created_at DESC, id DESC`,
+		`SELECT DISTINCT ON (run_id, domain_id) run_id, domain_id, 'open_recursion',
+			CASE WHEN open_recursion_risk THEN 'warning' ELSE 'ok' END,
+			jsonb_build_object(
+				'open_recursion_risk', COALESCE(open_recursion_risk, false),
+				'vulnerable_recursion_servers', COALESCE(vulnerable_recursion_servers, '[]'::jsonb))
+		 FROM domain_diagnostics_legacy
+		 WHERE open_recursion_risk IS NOT NULL OR vulnerable_recursion_servers IS NOT NULL
+		 ORDER BY run_id, domain_id, created_at DESC, id DESC`,
+		`SELECT DISTINCT ON (run_id, domain_id) run_id, domain_id, 'edns0_support',
+			CASE WHEN edns0_validation THEN 'ok' ELSE 'warning' END,
+			jsonb_build_object(
+				'edns0_validation', COALESCE(edns0_validation, false),
+				'non_edns0_servers', COALESCE(non_edns0_servers, '[]'::jsonb))
+		 FROM domain_diagnostics_legacy
+		 WHERE edns0_validation IS NOT NULL OR non_edns0_servers IS NOT NULL
+		 ORDER BY run_id, domain_id, created_at DESC, id DESC`,
+		`SELECT DISTINCT ON (run_id, domain_id) run_id, domain_id, 'tcp_support',
+			CASE WHEN tcp_support_validation THEN 'ok' ELSE 'warning' END,
+			jsonb_build_object(
+				'tcp_support_validation', COALESCE(tcp_support_validation, false),
+				'non_tcp_servers', COALESCE(non_tcp_servers, '[]'::jsonb))
+		 FROM domain_diagnostics_legacy
+		 WHERE tcp_support_validation IS NOT NULL OR non_tcp_servers IS NOT NULL
+		 ORDER BY run_id, domain_id, created_at DESC, id DESC`,
+	}
+	for _, migration := range migrations {
+		if _, err := tx.Exec(`INSERT INTO domain_diagnostics
+			(run_id, domain_id, test_name, status, result) ` + migration); err != nil {
+			return fmt.Errorf("migrate legacy domain diagnostics: %w", err)
+		}
+	}
+	if _, err := tx.Exec(`DROP TABLE domain_diagnostics_legacy`); err != nil {
+		return fmt.Errorf("drop legacy domain_diagnostics: %w", err)
+	}
+	if err := createDomainDiagnosticsIndexes(tx); err != nil {
+		return err
+	}
+	return tx.Commit()
 }
 
-// SaveAuthoritativeDiagnosis updates the AA flag metrics for a domain run.
-func SaveAuthoritativeDiagnosis(runID, domainID int, diagnosis analyzer.AuthoritativeDiagnosis, db *sql.DB) {
-	nonAuthoritative, err := json.Marshal(diagnosis.NonAuthoritativeServers)
+func createDomainDiagnosticsTable(tx *sql.Tx) error {
+	_, err := tx.Exec(`CREATE TABLE domain_diagnostics (
+		id SERIAL PRIMARY KEY,
+		run_id integer NOT NULL REFERENCES runs(id) ON DELETE CASCADE,
+		domain_id integer NOT NULL REFERENCES domain(id) ON DELETE CASCADE,
+		test_name varchar(64) NOT NULL,
+		status varchar(16) NOT NULL CHECK (status IN ('ok', 'warning', 'error')),
+		result jsonb NOT NULL,
+		created_at timestamp NOT NULL DEFAULT now(),
+		UNIQUE (run_id, domain_id, test_name)
+	)`)
 	if err != nil {
-		panic(err)
+		return fmt.Errorf("create generic domain_diagnostics table: %w", err)
 	}
-	_, err = db.Exec(
-		`UPDATE domain_diagnostics
-		 SET authoritative_flag_check = $1,
-		     non_authoritative_servers = $2::jsonb
-		 WHERE run_id = $3 AND domain_id = $4`,
-		diagnosis.AllAuthoritative, nonAuthoritative, runID, domainID,
-	)
-	if err != nil {
-		panic(err)
-	}
+	return nil
 }
 
-// SaveRecursionDiagnosis updates the open recursion metrics for a domain run.
-func SaveRecursionDiagnosis(runID, domainID int, diagnosis analyzer.RecursionDiagnosis, db *sql.DB) {
-	vulnerable, err := json.Marshal(diagnosis.VulnerableRecursionServers)
-	if err != nil {
-		panic(err)
+func createDomainDiagnosticsIndexes(tx *sql.Tx) error {
+	for _, statement := range []string{
+		`CREATE INDEX IF NOT EXISTS idx_domain_diagnostics_run_domain
+			ON domain_diagnostics (run_id, domain_id)`,
+		`CREATE INDEX IF NOT EXISTS idx_domain_diagnostics_test_status
+			ON domain_diagnostics (test_name, status)`,
+	} {
+		if _, err := tx.Exec(statement); err != nil {
+			return fmt.Errorf("create domain_diagnostics index: %w", err)
+		}
 	}
-	_, err = db.Exec(
-		`UPDATE domain_diagnostics
-		 SET open_recursion_risk = $1,
-		     vulnerable_recursion_servers = $2::jsonb
-		 WHERE run_id = $3 AND domain_id = $4`,
-		diagnosis.OpenRecursionRisk, vulnerable, runID, domainID,
-	)
-	if err != nil {
-		panic(err)
-	}
-}
-
-// SaveEDNS0Diagnosis updates the EDNS0 support metrics for a domain run.
-func SaveEDNS0Diagnosis(runID, domainID int, diagnosis analyzer.EDNS0Diagnosis, db *sql.DB) {
-	nonEDNS0, err := json.Marshal(diagnosis.NonEDNS0Servers)
-	if err != nil {
-		panic(err)
-	}
-	_, err = db.Exec(
-		`UPDATE domain_diagnostics
-		 SET edns0_validation = $1,
-		     non_edns0_servers = $2::jsonb
-		 WHERE run_id = $3 AND domain_id = $4`,
-		diagnosis.EDNS0Validation, nonEDNS0, runID, domainID,
-	)
-	if err != nil {
-		panic(err)
-	}
-}
-
-// SaveTCPDiagnosis updates the TCP/53 support metrics for a domain run.
-func SaveTCPDiagnosis(runID, domainID int, diagnosis analyzer.TCPDiagnosis, db *sql.DB) {
-	nonTCP, err := json.Marshal(diagnosis.NonTCPServers)
-	if err != nil {
-		panic(err)
-	}
-	_, err = db.Exec(
-		`UPDATE domain_diagnostics
-		 SET tcp_support_validation = $1,
-		     non_tcp_servers = $2::jsonb
-		 WHERE run_id = $3 AND domain_id = $4`,
-		diagnosis.TCPSupportValidation, nonTCP, runID, domainID,
-	)
-	if err != nil {
-		panic(err)
-	}
+	return nil
 }
 
 // DropTable drops the specified table from the database if the `drop` flag is true.

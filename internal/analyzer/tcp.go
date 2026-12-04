@@ -12,23 +12,25 @@ type TCPCheckResult struct {
 type TCPDiagnosis struct {
 	TCPSupportValidation bool             `json:"tcp_support_validation"`
 	NonTCPServers        []TCPCheckResult `json:"non_tcp_servers"`
+	UnverifiableServers  []TCPCheckResult `json:"unverifiable_servers"`
 }
 
 // ValidateTCPSupport verifies that every reachable server supports TCP/53.
 func ValidateTCPSupport(results []TCPCheckResult) TCPDiagnosis {
 	diagnosis := TCPDiagnosis{
-		NonTCPServers: []TCPCheckResult{},
+		NonTCPServers:       []TCPCheckResult{},
+		UnverifiableServers: []TCPCheckResult{},
 	}
-	validCount := 0
 	for _, result := range results {
-		if result.TCPSupported == nil {
-			continue
+		if result.Error != "" || result.TCPSupported == nil {
+			diagnosis.UnverifiableServers = append(diagnosis.UnverifiableServers, result)
 		}
-		validCount++
-		if !*result.TCPSupported {
+		if result.TCPSupported != nil && !*result.TCPSupported {
 			diagnosis.NonTCPServers = append(diagnosis.NonTCPServers, result)
 		}
 	}
-	diagnosis.TCPSupportValidation = validCount > 0 && len(diagnosis.NonTCPServers) == 0
+	diagnosis.TCPSupportValidation = len(results) > 0 &&
+		len(diagnosis.UnverifiableServers) == 0 &&
+		len(diagnosis.NonTCPServers) == 0
 	return diagnosis
 }
