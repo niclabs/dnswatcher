@@ -175,3 +175,8 @@ Se implementaron nuevas métricas alineadas al estándar [RSSAC047](https://www.
 - [ ] **Diversidad geográfica de vantage points** — Expandir a múltiples puntos de medición distribuidos por región y red (mínimo 20 recomendados). *(RSSAC047 §3.1, §3.2)*
 
 Para más detalle ver `Implementaciones/lista_implementaciones.txt`
+
+
+## Documentación anexa
+
+- [Diagnósticos integrados desde DoctorDNS](docs/doctor-dns-diagnostics.md): resultados, estados y guía para integrar diagnósticos nuevos.
