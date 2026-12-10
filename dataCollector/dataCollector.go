@@ -1111,8 +1111,9 @@ func collectSingleDomainInfo(domainName string, runId int, db *sql.DB) {
 			authorityResults = append(authorityResults, authorityResult)
 		}
 		soaDiagnosis := analyzer.ValidateSerialSync(soaResults)
+		dbController.SaveSOASerialFrequencies(runId, domainId, soaDiagnosis.Frequencies, db)
 		soaStatus := dbController.DiagnosticStatusOK
-		if !soaDiagnosis.IsSynchronized || len(soaDiagnosis.UnverifiableServers) > 0 {
+		if !soaDiagnosis.IsSynchronized {
 			soaStatus = dbController.DiagnosticStatusWarning
 		}
 		dbController.SaveDomainDiagnostic(runId, domainId, dbController.DiagnosticTestSOASerialSync, soaStatus, soaDiagnosis, db)

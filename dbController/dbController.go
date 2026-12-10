@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/miekg/dns"
+	"github.com/niclabs/Observatorio/internal/analyzer"
 )
 
 const (
@@ -45,6 +46,7 @@ func CreateTables(db *sql.DB, drop bool) {
 	if drop {
 		for _, table := range []string{
 			"web_presence",
+			"soa_serial_frequencies",
 			"domain_diagnostics",
 			"nsid_results",
 			"redundancy_distribution",
@@ -88,6 +90,10 @@ func CreateTables(db *sql.DB, drop bool) {
 	}
 
 	if err := ensureDomainDiagnosticsTable(db); err != nil {
+		fmt.Println("OpenConnections", db.Stats())
+		panic(err)
+	}
+	if err := ensureSOASerialFrequenciesTable(db); err != nil {
 		fmt.Println("OpenConnections", db.Stats())
 		panic(err)
 	}
@@ -193,6 +199,63 @@ func SaveDomainDiagnostic(runID, domainID int, testName, status string, payload 
 	if err != nil {
 		panic(err)
 	}
+}
+
+// SaveSOASerialFrequencies replaces the serial distribution for one domain run.
+func SaveSOASerialFrequencies(runID, domainID int, frequencies []analyzer.SOASerialFrequencyEntry, db *sql.DB) {
+	tx, err := db.Begin()
+	if err != nil {
+		panic(fmt.Errorf("begin SOA serial frequencies save: %w", err))
+	}
+	defer tx.Rollback()
+
+	var lockedDomainID int
+	if err := tx.QueryRow(`SELECT id FROM domain WHERE id = $1 FOR UPDATE`, domainID).Scan(&lockedDomainID); err != nil {
+		panic(fmt.Errorf("lock domain %d while saving SOA serial frequencies: %w", domainID, err))
+	}
+	if _, err := tx.Exec(`DELETE FROM soa_serial_frequencies WHERE run_id = $1 AND domain_id = $2`, runID, domainID); err != nil {
+		panic(fmt.Errorf("delete previous SOA serial frequencies: %w", err))
+	}
+
+	for _, frequency := range frequencies {
+		servers, err := json.Marshal(frequency.Servers)
+		if err != nil {
+			panic(fmt.Errorf("marshal SOA serial frequency servers: %w", err))
+		}
+		_, err = tx.Exec(`INSERT INTO soa_serial_frequencies
+			(run_id, domain_id, serial, frequency, servers, is_highest, is_modal)
+			VALUES ($1, $2, $3, $4, $5::jsonb, $6, $7)`,
+			runID, domainID, int64(frequency.Serial), frequency.Frequency, string(servers),
+			frequency.IsHighest, frequency.IsModal)
+		if err != nil {
+			panic(fmt.Errorf("insert SOA serial frequency %d: %w", frequency.Serial, err))
+		}
+	}
+	if err := tx.Commit(); err != nil {
+		panic(fmt.Errorf("commit SOA serial frequencies save: %w", err))
+	}
+}
+
+func ensureSOASerialFrequenciesTable(db *sql.DB) error {
+	if _, err := db.Exec(`CREATE TABLE IF NOT EXISTS soa_serial_frequencies (
+		id SERIAL PRIMARY KEY,
+		run_id integer NOT NULL REFERENCES runs(id) ON DELETE CASCADE,
+		domain_id integer NOT NULL REFERENCES domain(id) ON DELETE CASCADE,
+		serial bigint NOT NULL CHECK (serial >= 0 AND serial <= 4294967295),
+		frequency integer NOT NULL CHECK (frequency > 0),
+		servers jsonb NOT NULL,
+		is_highest boolean NOT NULL DEFAULT false,
+		is_modal boolean NOT NULL DEFAULT false,
+		created_at timestamp NOT NULL DEFAULT now(),
+		UNIQUE (run_id, domain_id, serial)
+	)`); err != nil {
+		return fmt.Errorf("create SOA serial frequencies table: %w", err)
+	}
+	if _, err := db.Exec(`CREATE INDEX IF NOT EXISTS idx_soa_freq_run_domain
+		ON soa_serial_frequencies (run_id, domain_id)`); err != nil {
+		return fmt.Errorf("create SOA serial frequencies index: %w", err)
+	}
+	return nil
 }
 
 func ensureDomainDiagnosticsTable(db *sql.DB) error {
