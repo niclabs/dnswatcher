@@ -42,8 +42,7 @@ func main() {
 	}
 
 	rows, err := db.QueryContext(ctx, `
-		SELECT id, run_id, domain_id, delegation_status,
-			delegation_missing_in_primary, delegation_missing_in_parent
+		SELECT id, run_id, domain_id, test_name, status, result
 		FROM public.domain_diagnostics
 		ORDER BY id DESC
 		LIMIT 10`)
@@ -54,13 +53,13 @@ func main() {
 
 	for rows.Next() {
 		var id, runID, domainID int
-		var status string
-		var missingPrimary, missingParent []byte
-		if err := rows.Scan(&id, &runID, &domainID, &status, &missingPrimary, &missingParent); err != nil {
+		var testName, status string
+		var result []byte
+		if err := rows.Scan(&id, &runID, &domainID, &testName, &status, &result); err != nil {
 			log.Fatal(err)
 		}
-		fmt.Printf("id=%d run_id=%d domain_id=%d status=%s missing_in_primary=%s missing_in_parent=%s\n",
-			id, runID, domainID, status, missingPrimary, missingParent)
+		fmt.Printf("id=%d run_id=%d domain_id=%d test_name=%s status=%s result=%s\n",
+			id, runID, domainID, testName, status, result)
 	}
 	if err := rows.Err(); err != nil {
 		log.Fatal(err)

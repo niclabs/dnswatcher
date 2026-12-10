@@ -11,6 +11,7 @@ func TestValidateOpenRecursion(t *testing.T) {
 		result       RecursionCheckResult
 		expectedRisk bool
 		vulnerable   int
+		unverifiable int
 	}{
 		{
 			name: "authoritative server without recursion",
@@ -31,11 +32,29 @@ func TestValidateOpenRecursion(t *testing.T) {
 			vulnerable:   1,
 		},
 		{
+			name: "recursion available flag is sufficient to report risk",
+			result: RecursionCheckResult{
+				Server:             "ns3.example",
+				Authoritative:      &isFalse,
+				RecursionAvailable: &isTrue,
+			},
+			expectedRisk: true,
+			vulnerable:   1,
+		},
+		{
 			name: "network error",
 			result: RecursionCheckResult{
-				Server: "ns3.example",
+				Server: "ns4.example",
 				Error:  "ns_unverifiable_error",
 			},
+			unverifiable: 1,
+		},
+		{
+			name: "missing recursion flag is unverifiable",
+			result: RecursionCheckResult{
+				Server: "ns5.example",
+			},
+			unverifiable: 1,
 		},
 	}
 
@@ -47,6 +66,9 @@ func TestValidateOpenRecursion(t *testing.T) {
 			}
 			if len(diagnosis.VulnerableRecursionServers) != test.vulnerable {
 				t.Fatalf("vulnerable servers = %d, want %d", len(diagnosis.VulnerableRecursionServers), test.vulnerable)
+			}
+			if len(diagnosis.UnverifiableServers) != test.unverifiable {
+				t.Fatalf("unverifiable servers = %d, want %d", len(diagnosis.UnverifiableServers), test.unverifiable)
 			}
 		})
 	}

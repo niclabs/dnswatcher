@@ -1083,13 +1083,24 @@ func collectSingleDomainInfo(domainName string, runId int, db *sql.DB) {
 		cancel()
 		if delegationErr != nil {
 			manageError(fmt.Sprintf("delegation check: %s: %v", domainName, delegationErr))
-			dbController.SaveDelegationDiagnosis(runId, domainId, analyzer.DelegationDiagnosis{
+			message := "delegation_error"
+			if len(primaryNameservers) == 0 || len(parentNameservers) == 0 {
+				message = "delegation_unverifiable"
+			}
+			diagnosis := analyzer.DelegationDiagnosis{
 				Status:         "warning",
-				Message:        "delegation_error",
+				Message:        message,
 				PrimaryServers: primaryNameservers,
-			}, db)
+			}
+			dbController.SaveDomainDiagnostic(runId, domainId, dbController.DiagnosticTestDelegation,
+				dbController.DiagnosticStatusWarning, diagnosis, db)
 		} else {
-			dbController.SaveDelegationDiagnosis(runId, domainId, analyzer.CompareNS(primaryNameservers, parentNameservers), db)
+			diagnosis := analyzer.CompareNS(primaryNameservers, parentNameservers)
+			status := dbController.DiagnosticStatusOK
+			if diagnosis.Status != dbController.DiagnosticStatusOK {
+				status = dbController.DiagnosticStatusWarning
+			}
+			dbController.SaveDomainDiagnostic(runId, domainId, dbController.DiagnosticTestDelegation, status, diagnosis, db)
 		}
 
 		soaResults := make([]analyzer.NSSerialResult, 0, len(primaryNameservers))
@@ -1099,35 +1110,78 @@ func collectSingleDomainInfo(domainName string, runId int, db *sql.DB) {
 			soaResults = append(soaResults, soaResult)
 			authorityResults = append(authorityResults, authorityResult)
 		}
-		dbController.SaveSOASyncDiagnosis(runId, domainId, analyzer.ValidateSerialSync(soaResults), db)
-		dbController.SaveAuthoritativeDiagnosis(runId, domainId, analyzer.ValidateAuthoritativeFlags(authorityResults), db)
+		soaDiagnosis := analyzer.ValidateSerialSync(soaResults)
+		dbController.SaveSOASerialFrequencies(runId, domainId, soaDiagnosis.Frequencies, db)
+		soaStatus := dbController.DiagnosticStatusOK
+		if !soaDiagnosis.IsSynchronized {
+			soaStatus = dbController.DiagnosticStatusWarning
+		}
+		dbController.SaveDomainDiagnostic(runId, domainId, dbController.DiagnosticTestSOASerialSync, soaStatus, soaDiagnosis, db)
+
+		authorityDiagnosis := analyzer.ValidateAuthoritativeFlags(authorityResults)
+		authorityStatus := dbController.DiagnosticStatusOK
+		if !authorityDiagnosis.AllAuthoritative {
+			authorityStatus = dbController.DiagnosticStatusWarning
+		}
+		dbController.SaveDomainDiagnostic(runId, domainId, dbController.DiagnosticTestAuthoritative, authorityStatus, authorityDiagnosis, db)
+
 		recursionResults := make([]analyzer.RecursionCheckResult, 0, len(primaryNameservers))
-		for index, nameserver := range primaryNameservers {
-			if authorityResults[index].Authoritative != nil &&
-				*authorityResults[index].Authoritative &&
-				authorityResults[index].Error == "" {
-				recursionResults = append(recursionResults, queryRecursionAndAA(nameserver, domainName))
-			}
-		}
-		dbController.SaveRecursionDiagnosis(runId, domainId, analyzer.ValidateOpenRecursion(recursionResults), db)
 		ednsResults := make([]analyzer.EDNS0CheckResult, 0, len(primaryNameservers))
-		for index, nameserver := range primaryNameservers {
-			if authorityResults[index].Authoritative != nil &&
-				*authorityResults[index].Authoritative &&
-				authorityResults[index].Error == "" {
-				ednsResults = append(ednsResults, queryEDNS0(nameserver, domainName))
-			}
-		}
-		dbController.SaveEDNS0Diagnosis(runId, domainId, analyzer.ValidateEDNS0(ednsResults), db)
 		tcpResults := make([]analyzer.TCPCheckResult, 0, len(primaryNameservers))
 		for index, nameserver := range primaryNameservers {
-			if authorityResults[index].Authoritative != nil &&
-				*authorityResults[index].Authoritative &&
-				authorityResults[index].Error == "" {
-				tcpResults = append(tcpResults, queryTCPSupport(nameserver, domainName))
+			authorityResult := authorityResults[index]
+			if authorityResult.Authoritative == nil ||
+				!*authorityResult.Authoritative ||
+				authorityResult.Error != "" {
+				reason := authorityResult.Error
+				if reason == "" {
+					if authorityResult.Authoritative != nil && !*authorityResult.Authoritative {
+						reason = "server_not_authoritative"
+					} else {
+						reason = "authoritative_check_unverifiable"
+					}
+				}
+				recursionResults = append(recursionResults, analyzer.RecursionCheckResult{
+					Server: nameserver,
+					Error:  reason,
+				})
+				ednsResults = append(ednsResults, analyzer.EDNS0CheckResult{
+					Server: nameserver,
+					Error:  reason,
+				})
+				tcpResults = append(tcpResults, analyzer.TCPCheckResult{
+					Server: nameserver,
+					Error:  reason,
+				})
+				continue
 			}
+			recursionResults = append(recursionResults, queryRecursionAndAA(nameserver, domainName))
+			ednsResults = append(ednsResults, queryEDNS0(nameserver, domainName))
+			tcpResults = append(tcpResults, queryTCPSupport(nameserver, domainName))
 		}
-		dbController.SaveTCPDiagnosis(runId, domainId, analyzer.ValidateTCPSupport(tcpResults), db)
+
+		recursionDiagnosis := analyzer.ValidateOpenRecursion(recursionResults)
+		recursionStatus := dbController.DiagnosticStatusOK
+		if recursionDiagnosis.OpenRecursionRisk ||
+			len(recursionDiagnosis.UnverifiableServers) > 0 ||
+			len(recursionResults) == 0 {
+			recursionStatus = dbController.DiagnosticStatusWarning
+		}
+		dbController.SaveDomainDiagnostic(runId, domainId, dbController.DiagnosticTestOpenRecursion, recursionStatus, recursionDiagnosis, db)
+
+		ednsDiagnosis := analyzer.ValidateEDNS0(ednsResults)
+		ednsStatus := dbController.DiagnosticStatusOK
+		if !ednsDiagnosis.EDNS0Validation {
+			ednsStatus = dbController.DiagnosticStatusWarning
+		}
+		dbController.SaveDomainDiagnostic(runId, domainId, dbController.DiagnosticTestEDNS0Support, ednsStatus, ednsDiagnosis, db)
+
+		tcpDiagnosis := analyzer.ValidateTCPSupport(tcpResults)
+		tcpStatus := dbController.DiagnosticStatusOK
+		if !tcpDiagnosis.TCPSupportValidation {
+			tcpStatus = dbController.DiagnosticStatusWarning
+		}
+		dbController.SaveDomainDiagnostic(runId, domainId, dbController.DiagnosticTestTCPSupport, tcpStatus, tcpDiagnosis, db)
 
 		for _, nameserver := range domainsNameservers { //for each nameserver of the current domain_name
 			if ns, ok := nameserver.(*dns.NS); ok {
@@ -1305,6 +1359,7 @@ func queryAuthoritativeAndSOA(nsServer, domainName string) (analyzer.NSSerialRes
 	}
 
 	if response.Rcode != dns.RcodeSuccess {
+		authorityResult.Error = "ns_unverifiable_rcode_error"
 		return analyzer.NSSerialResult{Server: nsServer, Error: "ns_unverifiable_rcode_error"},
 			authorityResult
 	}

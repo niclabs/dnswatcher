@@ -62,6 +62,10 @@ func main() {
 	if err != nil {
 		log.Fatalf("find domain %q: %v", *domain, err)
 	}
-	dbController.SaveDelegationDiagnosis(*runID, domainID, diagnosis, db)
+	status := dbController.DiagnosticStatusOK
+	if diagnosis.Status != dbController.DiagnosticStatusOK {
+		status = dbController.DiagnosticStatusWarning
+	}
+	dbController.SaveDomainDiagnostic(*runID, domainID, dbController.DiagnosticTestDelegation, status, diagnosis, db)
 	fmt.Printf("Saved diagnosis for run_id=%d domain_id=%d\n", *runID, domainID)
 }

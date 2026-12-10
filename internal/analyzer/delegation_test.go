@@ -17,3 +17,24 @@ func TestCompareNS(t *testing.T) {
 		t.Fatalf("missing in parent = %#v", got.MissingInParent)
 	}
 }
+
+func TestCompareNSEmptySetIsUnverifiable(t *testing.T) {
+	tests := []struct {
+		name    string
+		primary []string
+		parent  []string
+	}{
+		{name: "both empty"},
+		{name: "primary empty", parent: []string{"ns1.example"}},
+		{name: "parent empty", primary: []string{"ns1.example"}},
+	}
+
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			got := CompareNS(test.primary, test.parent)
+			if got.Status != "warning" || got.Message != "delegation_unverifiable" {
+				t.Fatalf("status/message = %q/%q, want warning/delegation_unverifiable", got.Status, got.Message)
+			}
+		})
+	}
+}
